@@ -12,5 +12,5 @@
 ## 여기 없는 것
 
 - **업무 진행·결정 기록**은 이 저장소가 아니라 프로젝트 폴더에 있다
-  (`C:\agent\projects\P009-html-presentation\` 의 `STATUS.md`, `goal.md`).
+  (`C:\ai-cortex\agent\projects\P009-html-presentation\` 의 `STATUS.md`, `goal.md`).
   코드가 바뀌면 틀리는 것만 저장소 안에 둔다.

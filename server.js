@@ -863,57 +863,65 @@ app.post('/api/posts', requireLoginOrToken, async (req, res, next) => {
  * 한 번에 받아 임시 폴더에 다 쓴 뒤 제자리로 옮기면 그런 상태가 생기지 않는다.
  * 내용은 전부 base64 로 받는다 - 그림과 글자를 같은 길로 보내려면 그게 제일 단순하다.
  */
+/**
+ * 올라온 묶음을 검사해 디스크에 쓸 형태로 바꾼다.
+ * 새로 올릴 때와 갈아 끼울 때가 **같은 관문**을 지나야 한다 - 한쪽만 고치면 받는 기준이 갈린다.
+ *
+ * 반환값: `{ files, entry, entryHtml }` 또는 `{ error }`.
+ */
+function prepareBundle({ entry, files }) {
+  if (!Array.isArray(files) || !files.length) return { error: '파일이 없습니다.' }
+  if (files.length > bundle.MAX_FILES) {
+    return { error: `파일이 너무 많습니다. (한도 ${bundle.MAX_FILES}개)` }
+  }
+
+  const prepared = []
+  const seen = new Set()
+  for (const raw of files) {
+    const checked = bundle.safePath(raw?.path)
+    if (checked.error) return { error: checked.error }
+    // 윈도우·맥은 대소문자를 안 가린다. 같은 자리에 두 번 쓰면 하나가 조용히 사라진다.
+    const key = checked.path.toLowerCase()
+    if (seen.has(key)) return { error: `같은 파일이 두 번 있습니다: ${checked.path}` }
+    seen.add(key)
+
+    let bytes = Buffer.from(String(raw?.content ?? ''), 'base64')
+    // 문자셋 선언이 없으면 한글이 깨진다. 파일 하나짜리 업로드와 같은 처리를 한다.
+    if (bundle.isHtml(checked.path)) {
+      bytes = Buffer.from(ensureCharset(bytes.toString('utf8')), 'utf8')
+    }
+    prepared.push({ path: checked.path, bytes })
+  }
+
+  const entryCheck = bundle.safePath(entry)
+  if (entryCheck.error || !bundle.isHtml(entryCheck.path)) {
+    return { error: '첫 화면은 HTML 이어야 합니다.' }
+  }
+  const entryFile = prepared.find((f) => f.path === entryCheck.path)
+  if (!entryFile) return { error: '첫 화면으로 고른 파일이 묶음에 없습니다.' }
+
+  return { files: prepared, entry: entryCheck.path, entryHtml: entryFile.bytes.toString('utf8') }
+}
+
 app.post('/api/posts/bundle', requireLoginOrToken, async (req, res, next) => {
   try {
-    const { title, entry, files } = req.body ?? {}
-
-    if (!Array.isArray(files) || !files.length) {
-      return res.status(400).json({ error: '파일이 없습니다.' })
-    }
-    if (files.length > bundle.MAX_FILES) {
-      return res.status(400).json({ error: `파일이 너무 많습니다. (한도 ${bundle.MAX_FILES}개)` })
-    }
+    const { title } = req.body ?? {}
 
     const where = await pickFolder(req.body ?? {})
     if (where.error) return res.status(400).json({ error: where.error })
 
-    const prepared = []
-    const seen = new Set()
-    for (const raw of files) {
-      const checked = bundle.safePath(raw?.path)
-      if (checked.error) return res.status(400).json({ error: checked.error })
-      // 윈도우·맥은 대소문자를 안 가린다. 같은 자리에 두 번 쓰면 하나가 조용히 사라진다.
-      const key = checked.path.toLowerCase()
-      if (seen.has(key)) {
-        return res.status(400).json({ error: `같은 파일이 두 번 있습니다: ${checked.path}` })
-      }
-      seen.add(key)
+    const prepared = prepareBundle(req.body ?? {})
+    if (prepared.error) return res.status(400).json({ error: prepared.error })
 
-      let bytes = Buffer.from(String(raw?.content ?? ''), 'base64')
-      // 문자셋 선언이 없으면 한글이 깨진다. 파일 하나짜리 업로드와 같은 처리를 한다.
-      if (bundle.isHtml(checked.path)) {
-        bytes = Buffer.from(ensureCharset(bytes.toString('utf8')), 'utf8')
-      }
-      prepared.push({ path: checked.path, bytes })
-    }
-
-    const entryCheck = bundle.safePath(entry)
-    if (entryCheck.error || !bundle.isHtml(entryCheck.path)) {
-      return res.status(400).json({ error: '첫 화면은 HTML 이어야 합니다.' })
-    }
-    const entryFile = prepared.find((f) => f.path === entryCheck.path)
-    if (!entryFile) return res.status(400).json({ error: '첫 화면으로 고른 파일이 묶음에 없습니다.' })
-
-    const entryHtml = entryFile.bytes.toString('utf8')
     const post = await store.createBundle({
       title: normalizeLabel(
-        title || extractTitle(entryHtml) || baseName(entryCheck.path),
+        title || extractTitle(prepared.entryHtml) || baseName(prepared.entry),
         '제목 없는 발표',
       ),
-      entry: entryCheck.path,
-      files: prepared,
+      entry: prepared.entry,
+      files: prepared.files,
       folderId: where.folderId,
-      storage: scanStorageUse(entryHtml),
+      storage: scanStorageUse(prepared.entryHtml),
     })
     res.status(201).json({ post })
   } catch (err) {
@@ -921,14 +929,57 @@ app.post('/api/posts/bundle', requireLoginOrToken, async (req, res, next) => {
   }
 })
 
+/*
+ * 묶음을 통째로 새 버전으로 바꾼다. **id 와 공유 주소가 그대로 산다** -
+ * 새로 올려서 바꾸면 이미 뿌린 주소가 죽어서, 고칠 때마다 주소를 다시 돌려야 했다.
+ *
+ * 제목은 건드리지 않는다. 파일 하나짜리 바꾸기(PATCH /api/posts/:id)와 같은 규칙이다 -
+ * 내용을 고쳤다고 사람이 붙여 둔 이름까지 바꿀 이유가 없다.
+ */
+app.patch('/api/posts/:id/bundle', requireLoginOrToken, async (req, res, next) => {
+  try {
+    const post = withPost(req, res)
+    if (!post) return
+    if (post.kind !== 'bundle') {
+      return res.status(400).json({
+        error: '파일 하나짜리 자료입니다. 폴더로는 바꿀 수 없습니다 - 새로 올리세요.',
+      })
+    }
+
+    const prepared = prepareBundle(req.body ?? {})
+    if (prepared.error) return res.status(400).json({ error: prepared.error })
+
+    res.json({
+      post: await store.replaceBundle(post.id, {
+        entry: prepared.entry,
+        files: prepared.files,
+        storage: scanStorageUse(prepared.entryHtml),
+      }),
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
 app.patch('/api/posts/:id', requireLoginOrToken, async (req, res, next) => {
   try {
-    if (!withPost(req, res)) return
+    const post = withPost(req, res)
+    if (!post) return
     const { title, html, filename, folderId, shared, notes } = req.body ?? {}
     const patch = {}
     if (typeof title === 'string') patch.title = normalizeLabel(title, '제목 없는 발표')
     if (typeof notes === 'string') patch.notes = notes.slice(0, MAX_NOTES)
     if (typeof html === 'string') {
+      /*
+       * 묶음에 파일 하나를 올리면 폴더가 통째로 지워지고 파일 하나짜리 글로 바뀌었다.
+       * img/ 가 통째로 날아가는데 묻지도 않았다. 종류를 바꾸는 길은 막고,
+       * 정말 바꾸려면 새로 올리고 옛 글을 휴지통으로 보내게 한다 - 그 길은 되돌릴 수 있다.
+       */
+      if (post.kind === 'bundle') {
+        return res.status(400).json({
+          error: '폴더형 자료는 파일 하나로 바꿀 수 없습니다. 폴더째 다시 올리세요.',
+        })
+      }
       const prepared = prepareUpload(html, filename)
       if (prepared.error) return res.status(400).json({ error: prepared.error })
       patch.kind = prepared.kind
