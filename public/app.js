@@ -69,6 +69,8 @@ const state = {
   query: '',
   username: null,
   pickerMode: 'create',
+  // 폴더 고르기 창 하나를 새로 올리기와 새 버전으로 바꾸기가 같이 쓴다.
+  folderPickerMode: 'create',
   // 무엇을 볼지: live(지운 것 빼고) · all(다) · trash(지운 것만)
   view: localStorage.getItem(VIEW_KEY) || 'live',
   // 폴더 메뉴가 어느 폴더를 겨냥하고 있는지.
@@ -594,6 +596,9 @@ function renderStage() {
   // 묶음은 파일이 여럿이라 zip 으로 나간다. 단추 글씨로 그걸 미리 알려 준다.
   document.querySelector('[data-action="download"]').textContent =
     post.kind === 'bundle' ? 'zip 으로 내려받기' : '원본 내려받기'
+  // 묶음은 폴더 고르는 창이 뜬다. 누르기 전에 무엇을 고르게 될지 글씨로 알려 준다.
+  document.querySelector('[data-action="replace"]').textContent =
+    post.kind === 'bundle' ? '폴더째 새 버전 올리기' : '새 버전 올리기'
   el.toggleShare.textContent = post.shared ? '공유 끄기' : '공유 켜기'
   renderFolderSelect(post)
   applySandbox(post)
@@ -779,40 +784,83 @@ async function toBase64(file) {
   return btoa(binary)
 }
 
-async function uploadBundle(rawItems) {
-  const items = stripCommonRoot(rawItems.filter((it) => BUNDLE_OK.test(it.path)))
-  const dropped = rawItems.length - items.length
+/**
+ * 떨구거나 고른 폴더를 검사하고 첫 화면까지 정해 서버로 보낼 형태로 만든다.
+ * 새로 올릴 때와 새 버전으로 바꿀 때가 **같은 관문**을 지나야 한다 -
+ * 한쪽만 고치면 "올라가는데 못 바꾸는" 폴더가 생긴다.
+ *
+ * 돌려주는 값: `{ files, entry, count, dropped }` 또는 null(거절했거나 취소했을 때).
+ */
+async function prepareBundlePayload(rawItems) {
+  const kept = rawItems.filter((it) => BUNDLE_OK.test(it.path))
+  const dropped = rawItems.length - kept.length
 
-  if (!items.length) return toast('올릴 수 있는 파일이 폴더에 없습니다.', 'error')
+  // 거르고 나서 비었는지를 먼저 본다. 빈 목록을 stripCommonRoot 에 넘기면 터진다.
+  if (!kept.length) {
+    toast('올릴 수 있는 파일이 폴더에 없습니다.', 'error')
+    return null
+  }
+  const items = stripCommonRoot(kept)
   if (items.length > MAX_BUNDLE_FILES) {
-    return toast(`파일이 너무 많습니다. (${items.length}개 · 한도 ${MAX_BUNDLE_FILES}개)`, 'error')
+    toast(`파일이 너무 많습니다. (${items.length}개 · 한도 ${MAX_BUNDLE_FILES}개)`, 'error')
+    return null
   }
   const total = items.reduce((sum, it) => sum + it.file.size, 0)
   if (total > MAX_BUNDLE_BYTES) {
-    return toast(`너무 큽니다. (${Math.round(total / 1024 / 1024)} MB · 한도 40 MB)`, 'error')
+    toast(`너무 큽니다. (${Math.round(total / 1024 / 1024)} MB · 한도 40 MB)`, 'error')
+    return null
   }
 
   const candidates = entryCandidates(items)
-  if (!candidates.length) return toast('폴더 안에 HTML 이 없습니다.', 'error')
-
+  if (!candidates.length) {
+    toast('폴더 안에 HTML 이 없습니다.', 'error')
+    return null
+  }
   const entry = await askEntry(candidates, items)
-  if (!entry) return
+  if (!entry) return null
 
   toast(`${items.length}개 읽는 중…`)
+  const files = []
+  for (const it of items) files.push({ path: it.path, content: await toBase64(it.file) })
+  return { files, entry, count: items.length, dropped }
+}
+
+const droppedNote = (dropped) => (dropped ? ` (받지 않는 ${dropped}개는 뺐습니다)` : '')
+
+async function uploadBundle(rawItems) {
+  const ready = await prepareBundlePayload(rawItems)
+  if (!ready) return
+
   try {
-    const files = []
-    for (const it of items) files.push({ path: it.path, content: await toBase64(it.file) })
     const { post } = await api('POST', '/api/posts/bundle', {
-      entry,
-      files,
+      entry: ready.entry,
+      files: ready.files,
       folderId: state.activeFolderId,
     })
     await refresh()
     select(post.id)
-    toast(
-      `"${post.title}" 올렸습니다. 파일 ${items.length}개` +
-        (dropped ? ` (받지 않는 ${dropped}개는 뺐습니다)` : ''),
-    )
+    toast(`"${post.title}" 올렸습니다. 파일 ${ready.count}개` + droppedNote(ready.dropped))
+  } catch (err) {
+    toast(err.message, 'error')
+  }
+}
+
+/**
+ * 묶음을 통째로 새 버전으로 바꾼다. 공유 주소가 그대로 살아 있는 것이 이 길의 전부다.
+ * 고르는 동안 다른 글로 옮겨 갈 수 있어서 시작할 때의 id 를 쥐고 간다.
+ */
+async function replaceBundleCurrent(rawItems) {
+  const id = state.currentId
+  const ready = await prepareBundlePayload(rawItems)
+  if (!ready) return
+
+  try {
+    const { post } = await api('PATCH', `/api/posts/${id}/bundle`, {
+      entry: ready.entry,
+      files: ready.files,
+    })
+    await refresh()
+    toast(`"${post.title}" 을 새 버전으로 바꿨습니다. 파일 ${ready.count}개` + droppedNote(ready.dropped))
   } catch (err) {
     toast(err.message, 'error')
   }
@@ -837,6 +885,20 @@ function openPicker(mode) {
   el.picker.multiple = mode === 'create'
   el.picker.value = ''
   el.picker.click()
+}
+
+function openFolderPicker(mode) {
+  state.folderPickerMode = mode
+  el.folderPicker.value = ''
+  el.folderPicker.click()
+}
+
+/**
+ * 새 버전 올리기. 자료의 생김새대로 고르는 창이 갈린다 -
+ * 묶음에 파일 하나를 고르게 두면 폴더가 통째로 날아간다(서버도 거절한다).
+ */
+function startReplace() {
+  currentPost()?.kind === 'bundle' ? openFolderPicker('replace') : openPicker('replace')
 }
 
 /* ---------- 폴더 동작 ---------- */
@@ -1478,13 +1540,12 @@ el.collapseAllBtn.addEventListener('click', () => setAllCollapsed(state.collapse
 el.navHideBtn.addEventListener('click', () => toggleNav(true))
 el.navShowBtn.addEventListener('click', () => toggleNav(false))
 
-$('emptyFolderBtn').addEventListener('click', () => {
-  el.folderPicker.value = ''
-  el.folderPicker.click()
-})
+$('emptyFolderBtn').addEventListener('click', () => openFolderPicker('create'))
 
 el.folderPicker.addEventListener('change', () => {
-  if (el.folderPicker.files.length) uploadBundle(fromDirectoryInput(el.folderPicker.files))
+  if (!el.folderPicker.files.length) return
+  const items = fromDirectoryInput(el.folderPicker.files)
+  state.folderPickerMode === 'replace' ? replaceBundleCurrent(items) : uploadBundle(items)
 })
 
 el.picker.addEventListener('change', () => {
@@ -1507,7 +1568,7 @@ el.morePop.addEventListener('click', (e) => {
   const action = e.target.dataset.action
   if (!action) return
   if (action === 'rename') renamePost()
-  if (action === 'replace') openPicker('replace')
+  if (action === 'replace') startReplace()
   if (action === 'download') window.open(`/download/${state.currentId}`, '_blank')
   if (action === 'toggle-share') toggleShare()
   if (action === 'rotate-share') rotateShare()
